@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Juego LaGriyo</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: #000;
+      height: 100vh;
+      font-family: system-ui, Arial, sans-serif;
+    }
+    canvas {
+      border: 3px solid white;
+      background: #111;
+      display: block;
+      touch-action: none; /* evita scroll al tocar */
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="500" height="600"></canvas>
+
+  <script>
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+
+    // --- Estado general ---
+    let gameState = "menu"; // "menu" | "playing" | "gameover"
+    let lives = 5;
+    const maxLives = 5;
+    let highScore = 0;
+    const isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+
+    // Escalado visual para móvil/PC
+    function fitCanvas() {
+      const maxW = Math.min(window.innerWidth - 16, 700);
+      const maxH = Math.min(window.innerHeight - 16, 900);
+      const aspect = canvas.width / canvas.height;
+      let w = maxW;
+      let h = w / aspect;
+      if (h > maxH) { h = maxH; w = h * aspect; }
+      canvas.style.width = w + "px";
+      canvas.style.height = h + "px";
+    }
+    window.addEventListener("resize", fitCanvas);
+    fitCanvas();
+
+    // --- Jugador ---
+    const player = {
+      x: canvas.width / 2 - 25,
+      y: canvas.height - 100,
+      width: 100,
+      height: 100,
+      baseSpeed: 6,
+      get speed() {
+        return player.baseSpeed + undressLevel * 0.2; // leve incremento por nivel
+      }
+    };
+
+    let keys = {};
+    const touchControls = { left: false, right: false };
+
+    let goodObjects = [];
+    let badObjects = [];
+    let badObjectsHard = [];
+    let heartObjects = []; // NUEVO: corazones que caen
+
+    let score = 0;
+    let undressLevel = 0;
+
+    // Avatares (mismos nombres)
+    const avatarSources = ["avatar0.png","avatar1.png","avatar2.png","avatar3.png"];
+    const avatarImages = avatarSources.map(src => { const img = new Image(); img.src = src; return img; });
+    let currentAvatar = avatarImages[0];
+
+    function updateAvatar() {
+      const idx = Math.min(undressLevel, avatarImages.length - 1);
+      currentAvatar = avatarImages[idx];
+    }
+
+    // Fondos de nivel (mismos nombres y posibilidad de agregar fondonivel4,5,...)
+    const levelBackgroundSources = [null,"fondonivel1.png","fondonivel2.png","fondonivel3.png"];
+    const levelBackgroundImages = levelBackgroundSources.map(src => {
+      if (!src) return null;
+      const img = new Image(); img.src = src; return img;
+    });
+    function getLevelBgImage(level) {
+      if (level < levelBackgroundImages.length) return levelBackgroundImages[level];
+      const img = new Image(); img.src = `fondonivel${level}.png`; return img;
+    }
+
+    let bgImage = null;
+    let bgActiveUntil = 0;
+    let showMessage = false;
+
+    function showLevelBackground(level) {
+      if (level > 0) {
+        bgImage = getLevelBgImage(level);
+        bgActiveUntil = Date.now() + 4000; // 4s
+        showMessage = true;
+        playSfx(levelUpSound);
+      }
+    }
+
+    // Imágenes objetos (mismos nombres) + corazon.png
+    const goodImg = new Image(); goodImg.src = "billete.png";
+    const badImg = new Image(); badImg.src = "calavera5.png";
+    const badHardImg = new Image(); badHardImg.src = "calavera10.png";
+    const heartImg = new Image(); heartImg.src = "corazon.png"; // NUEVO
+
+    // Sonidos (mismos nombres)
+    const backgroundMusic = new Audio("fondo.mp3"); backgroundMusic.loop = true; backgroundMusic.volume = 0.4;
+    const levelUpSound = new Audio("levelup.mp3");
+    const goodSound    = new Audio("bueno.mp3");
+    const badSound     = new Audio("malo.mp3");
+    const splashSound  = new Audio("splash.mp3");
+
+    function playSfx(audioEl) {
+      try { audioEl.currentTime = 0; audioEl.play(); } catch (_) {}
+    }
+
+    // Desbloquear audio con primera interacción
+    let audioArmed = false;
+    function armAudioOnce() {
+      if (!audioArmed) { audioArmed = true; backgroundMusic.play().catch(() => {}); }
+    }
+    document.addEventListener("click", armAudioOnce, { once: true });
+    document.addEventListener("keydown", armAudioOnce, { once: true });
+
+    // Controles teclado
+    document.addEventListener("keydown", (e) => {
+      keys[e.key.toLowerCase()] = true;
+      if (gameState === "menu" && (e.key === " " || e.key === "Enter")) startGame();
+      else if (gameState === "gameover" && (e.key === " " || e.key === "Enter")) startGame();
+      else if (gameState === "gameover" && (e.key.toLowerCase() === "m")) toMenu();
+    });
+    document.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+
+    // Controles táctiles: zonas izquierda/derecha
+    function updateTouchStateFromEvent(ev) {
+      const rect = canvas.getBoundingClientRect();
+      const yStart = rect.top + rect.height * 0.65;
+      const leftZone  = { x0: rect.left, x1: rect.left + rect.width * 0.48, y0: yStart, y1: rect.bottom };
+      const rightZone = { x0: rect.left + rect.width * 0.52, x1: rect.right, y0: yStart, y1: rect.bottom };
+
+      let left = false, right = false;
+      for (const t of Array.from(ev.touches)) {
+        const x = t.clientX, y = t.clientY;
+        if (x >= leftZone.x0 && x <= leftZone.x1 && y >= leftZone.y0 && y <= leftZone.y1) left = true;
+        if (x >= rightZone.x0 && x <= rightZone.x1 && y >= rightZone.y0 && y <= rightZone.y1) right = true;
+      }
+      touchControls.left = left;
+      touchControls.right = right;
+    }
+    canvas.addEventListener("touchstart", (e) => { updateTouchStateFromEvent(e); if (gameState === "menu") startGame(); }, { passive: false });
+    canvas.addEventListener("touchmove",  (e) => { updateTouchStateFromEvent(e); }, { passive: false });
+    canvas.addEventListener("touchend",   (e) => { updateTouchStateFromEvent(e); }, { passive: false });
+    canvas.addEventListener("touchcancel",(e) => { updateTouchStateFromEvent(e); }, { passive: false });
+
+    // --- Spawn (mantengo la idea de progresión y rareza del corazón) ---
+    let lastSpawnGood = 0, lastSpawnBad = 0, lastSpawnHard = 0, lastSpawnHeart = 0;
+
+    function spawnGood() {
+      const speedBoost = 1 + undressLevel * 0.18;
+      goodObjects.push({ x: Math.random() * (canvas.width - 40), y: -40, size: 40, speed: 3 * speedBoost });
+    }
+    function spawnBad() {
+      const speedBoost = 1 + undressLevel * 0.20;
+      badObjects.push({ x: Math.random() * (canvas.width - 40), y: -40, size: 40, speed: 5 * speedBoost });
+    }
+    function spawnBadHard() {
+      const speedBoost = 1 + undressLevel * 0.22;
+      badObjectsHard.push({ x: Math.random() * (canvas.width - 50), y: -50, size: 50, speed: 6 * speedBoost });
+    }
+    function spawnHeart() {
+      const speedBoost = 1 + undressLevel * 0.25;
+      heartObjects.push({ x: Math.random() * (canvas.width - 40), y: -40, size: 35, speed: 7 * speedBoost }); // rápido
+    }
+
+    // Nivel por puntaje (cada 10 puntos)
+    function recalcLevelAfterScoreChange() {
+      const newLevel = Math.floor(score / 10);
+      if (newLevel !== undressLevel) {
+        const old = undressLevel;
+        undressLevel = newLevel;
+        updateAvatar();
+        if (undressLevel > old) showLevelBackground(undressLevel);
+      }
+    }
+
+    // Ciclo de vida del juego
+    function resetGame() {
+      player.x = canvas.width / 2 - 25;
+      player.y = canvas.height - 100;
+      goodObjects = [];
+      badObjects = [];
+      badObjectsHard = [];
+      heartObjects = [];
+      score = 0;
+      undressLevel = 0;
+      updateAvatar();
+      bgImage = null;
+      bgActiveUntil = 0;
+      showMessage = false;
+      lives = maxLives;
+      lastSpawnGood = lastSpawnBad = lastSpawnHard = lastSpawnHeart = 0;
+    }
+    function startGame() { resetGame(); gameState = "playing"; }
+    function toMenu()    { resetGame(); gameState = "menu";    }
+
+    // --- Update ---
+    function update(now) {
+      if (gameState !== "playing") return;
+
+      // Movimiento
+      const moveLeft = keys["arrowleft"] || keys["a"] || touchControls.left;
+      const moveRight = keys["arrowright"] || keys["d"] || touchControls.right;
+      if (moveLeft && player.x > 0) player.x -= player.speed;
+      if (moveRight && player.x < canvas.width - player.width) player.x += player.speed;
+
+      // Frecuencias (corazón muy escaso)
+      const lvl = undressLevel;
+      const goodInterval  = Math.max(600, 2000 - lvl * 150);
+      const badInterval   = Math.max(900, 3000 - lvl * 150);
+      const hardInterval  = Math.max(1500, 6000 - lvl * 250);
+      const heartInterval = 15000; // ~cada 15s
+
+      if (now - lastSpawnGood  > goodInterval)  { spawnGood();     lastSpawnGood  = now; }
+      if (now - lastSpawnBad   > badInterval)   { spawnBad();      lastSpawnBad   = now; }
+      if (now - lastSpawnHard  > hardInterval)  { spawnBadHard();  lastSpawnHard  = now; }
+      if (now - lastSpawnHeart > heartInterval) { spawnHeart();    lastSpawnHeart = now; }
+
+      // Colisiones y caídas fuera de pantalla
+      // buenas +1
+      for (let i = goodObjects.length - 1; i >= 0; i--) {
+        const obj = goodObjects[i];
+        obj.y += obj.speed;
+        if (obj.y > canvas.height) { goodObjects.splice(i, 1); continue; }
+        const collide = player.x < obj.x + obj.size &&
+                        player.x + player.width > obj.x &&
+                        player.y < obj.y + obj.size &&
+                        player.y + player.height > obj.y;
+        if (collide) {
+          goodObjects.splice(i, 1);
+          score += 1;
+          playSfx(goodSound);
+          recalcLevelAfterScoreChange();
+        }
+      }
+
+      // malas -5 (1 vida)
+      for (let i = badObjects.length - 1; i >= 0; i--) {
+        const obj = badObjects[i];
+        obj.y += obj.speed;
+        if (obj.y > canvas.height) { badObjects.splice(i, 1); continue; }
+        const collide = player.x < obj.x + obj.size &&
+                        player.x + player.width > obj.x &&
+                        player.y < obj.y + obj.size &&
+                        player.y + player.height > obj.y;
+        if (collide) {
+          badObjects.splice(i, 1);
+          score -= 5; if (score < 0) score = 0;
+          lives = Math.max(0, lives - 1);
+          playSfx(badSound);
+          recalcLevelAfterScoreChange();
+        }
+      }
+
+      // malas -10 (2 vidas)
+      for (let i = badObjectsHard.length - 1; i >= 0; i--) {
+        const obj = badObjectsHard[i];
+        obj.y += obj.speed;
+        if (obj.y > canvas.height) { badObjectsHard.splice(i, 1); continue; }
+        const collide = player.x < obj.x + obj.size &&
+                        player.x + player.width > obj.x &&
+                        player.y < obj.y + obj.size &&
+                        player.y + player.height > obj.y;
+        if (collide) {
+          badObjectsHard.splice(i, 1);
+          score -= 10; if (score < 0) score = 0;
+          lives = Math.max(0, lives - 2); // QUITA 2 VIDAS
+          playSfx(badSound);
+          recalcLevelAfterScoreChange();
+        }
+      }
+
+      // corazones (recupera vida hasta 5)
+      for (let i = heartObjects.length - 1; i >= 0; i--) {
+        const obj = heartObjects[i];
+        obj.y += obj.speed;
+        if (obj.y > canvas.height) { heartObjects.splice(i, 1); continue; }
+        const collide = player.x < obj.x + obj.size &&
+                        player.x + player.width > obj.x &&
+                        player.y < obj.y + obj.size &&
+                        player.y + player.height > obj.y;
+        if (collide) {
+          heartObjects.splice(i, 1);
+          if (lives < maxLives) lives += 1;
+          playSfx(goodSound);
+        }
+      }
+
+      // overlay de nivel
+      if (bgImage && Date.now() >= bgActiveUntil) {
+        bgImage = null; bgActiveUntil = 0; showMessage = false; playSfx(splashSound);
+      }
+
+      // Game Over
+      if (lives <= 0) {
+        highScore = Math.max(highScore, score);
+        gameState = "gameover";
+      }
+    }
+
+    // --- Dibujado ---
+    function drawBackgroundBase() {
+      const g = ctx.createLinearGradient(0, 0, 0, canvas.height);
+      g.addColorStop(0, "#0b0b0b");
+      g.addColorStop(1, "#111");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    function drawHUD() {
+      // Score y Nivel
+      ctx.fillStyle = "white";
+      ctx.font = "20px Arial";
+      ctx.textAlign = "left";
+      ctx.fillText("Puntos: " + score, 20, 30);
+      ctx.fillText("Nivel: " + undressLevel, 20, 60);
+
+      // Vidas (corazones rojos)
+      ctx.textAlign = "right";
+      ctx.font = "22px Arial";
+      let hearts = "";
+      for (let i=0; i<lives; i++) hearts += "❤";
+      ctx.fillStyle = "red";
+      ctx.fillText(hearts, canvas.width - 20, 30);
+
+      // Récord
+      ctx.textAlign = "right";
+      ctx.font = "16px Arial";
+      ctx.fillStyle = "white";
+      ctx.fillText("Récord: " + highScore, canvas.width - 20, 55);
+      ctx.textAlign = "left";
+    }
+
+    function drawMobileControls() {
+      if (!isTouch) return;
+      const w = canvas.width, h = canvas.height;
+      const y0 = h * 0.72, pad = 18, rW = w * 0.32, rH = h * 0.22;
+
+      ctx.globalAlpha = 0.18;
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(pad, y0, rW, rH);                    // izquierda
+      ctx.fillRect(w - pad - rW, y0, rW, rH);           // derecha
+      ctx.globalAlpha = 1;
+
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 32px Arial";
+      ctx.textAlign = "center";
+      ctx.fillText("◀", pad + rW/2, y0 + rH/2 + 12);
+      ctx.fillText("▶", w - pad - rW/2, y0 + rH/2 + 12);
+      ctx.textAlign = "left";
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBackgroundBase();
+
+      if (gameState === "menu") {
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.font = "bold 44px Arial Black";
+        ctx.fillText("LaGriyo", canvas.width/2, 140);
+
+        ctx.font = "20px Arial";
+        ctx.fillText("Atrapa billetes. Evita calaveras.", canvas.width/2, 190);
+        ctx.fillText("Atrapa corazones para recuperar vidas.", canvas.width/2, 220);
+
+        ctx.font = "22px Arial";
+        ctx.fillStyle = "yellow";
+        ctx.fillText("Toca o presiona ESPACIO para empezar", canvas.width/2, 330);
+        ctx.textAlign = "left";
+
+        drawMobileControls();
+        return;
+      }
+
+      if (gameState === "gameover") {
+        drawHUD();
+
+        ctx.globalAlpha = 0.6;
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.font = "bold 48px Arial Black";
+        ctx.fillText("GAME OVER", canvas.width/2, canvas.height/2 - 40);
+
+        ctx.font = "22px Arial";
+        ctx.fillText(`Puntos: ${score}  |  Nivel: ${undressLevel}`, canvas.width/2, canvas.height/2 + 5);
+        ctx.fillText(`Récord: ${highScore}`, canvas.width/2, canvas.height/2 + 35);
+
+        ctx.fillStyle = "yellow";
+        ctx.fillText("ESPACIO para reintentar  |  M para menú", canvas.width/2, canvas.height/2 + 85);
+        ctx.textAlign = "left";
+
+        drawMobileControls();
+        return;
+      }
+
+      // --- playing ---
+      // Avatar
+      ctx.save();
+      ctx.shadowColor = "rgba(255,255,255,0.15)";
+      ctx.shadowBlur = 8;
+      ctx.drawImage(currentAvatar, player.x, player.y, player.width, player.height);
+      ctx.restore();
+
+      // Objetos
+      for (const obj of goodObjects)      ctx.drawImage(goodImg,  obj.x, obj.y, obj.size, obj.size);
+      for (const obj of badObjects)       ctx.drawImage(badImg,   obj.x, obj.y, obj.size, obj.size);
+      for (const obj of badObjectsHard)   ctx.drawImage(badHardImg, obj.x, obj.y, obj.size, obj.size);
+      for (const obj of heartObjects)     ctx.drawImage(heartImg, obj.x, obj.y, obj.size, obj.size);
+
+      drawHUD();
+
+      // overlay de nivel
+      if (bgImage) {
+        ctx.globalAlpha = 0.30;
+        ctx.drawImage(bgImage, 0, 0, canvas.width, canvas.height);
+        ctx.globalAlpha = 1.0;
+
+        if (showMessage) {
+          ctx.fillStyle = "yellow";
+          ctx.font = "40px Arial Black";
+          ctx.textAlign = "center";
+          ctx.fillText("ME ENCUERASTE", canvas.width/2, canvas.height/2);
+          ctx.textAlign = "left";
+        }
+      }
+
+      drawMobileControls();
+    }
+
+    function gameLoop(t) {
+      update(t || performance.now());
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+
+    // Inicia
+    updateAvatar();
+    gameLoop();
+  </script>
+</body>
+</html>
